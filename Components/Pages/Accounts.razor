@@ -1,0 +1,53 @@
+@page "/accounts"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+@inject CurrentUser User
+@inject BudgetService Budget
+@inject PlaidClient Plaid
+@inject PlaidSync Sync
+@inject IDbContextFactory<ApplicationDbContext> Factory
+@inject Hangfire.IBackgroundJobClient Jobs
+@inject IJSRuntime JS
+<PageTitle>Accounts · SimpleBudget</PageTitle>
+<p class="eyebrow">YOUR MONEY, TOGETHER</p><h1>Accounts</h1><p class="lede">Cash for this paycheck. Savings for the next chapter.</p>
+@if (message is not null) { <p class="notice" role="status">@message</p> }
+<div class="toolbar"><RadzenButton Text="Connect a bank" Disabled="@(!Plaid.Configured || busy)" Click="Connect" /><RadzenButton Text="Refresh view" ButtonStyle="ButtonStyle.Light" Click="Load" /></div>
+@if (!Plaid.Configured) { <p class="muted">Plaid is not configured. You can use manual accounts until your server has Plaid credentials.</p> }
+@foreach (var item in items)
+{
+    <div class="connection-row"><div><strong>Bank connection</strong><p class="muted">Last sync: @(item.LastSyncAt?.ToString("u") ?? "Not synced yet") · @(item.Error ?? "Connected")</p></div><RadzenButton Text="Sync now" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Queue(item.Id))" /><RadzenButton Text="Repair login" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Repair(item.Id))" /></div>
+}
+@if (accounts.Count == 0) { <div class="empty">No accounts yet. Connect a bank or add your available balance below.</div> }
+@foreach (var account in accounts)
+{
+    <section class="account-card"><div><h2>@account.Name</h2><p class="muted">@account.Type · @account.Currency · @(account.PlaidAccountId is null ? "Manual" : "Plaid")</p></div><div><span class="eyebrow">AVAILABLE</span><h2>@(account.AvailableBalance?.ToString("N2") ?? "Unavailable") <small>@account.Currency</small></h2><p class="muted">Current: @account.CurrentBalance.ToString("N2") · refreshed @account.UpdatedAt.ToString("u")</p></div>
+        <label class="inline"><input type="checkbox" checked="@account.IncludeInBudget" @onchange="@(e => Toggle(account, (bool)e.Value!))" disabled="@busy" /> Include in paycheck plan (cash accounts only)</label>
+        @if (account.PlaidAccountId is null) { <label>Update available balance<InputNumber @bind-Value="account.AvailableBalance" step="0.01" /></label><RadzenButton Text="Save balance" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => SaveManual(account))" /> }
+    </section>
+}
+<section class="panel"><h2>Add a manual cash account</h2><EditForm Model="input" OnValidSubmit="AddManual" FormName="manual-account"><DataAnnotationsValidator /><ValidationSummary /><div class="form-grid"><label>Account name<InputText @bind-Value="input.Name" /></label><label>Available balance (USD)<InputNumber @bind-Value="input.Balance" step="0.01" /></label></div><RadzenButton Text="Add account" ButtonType="ButtonType.Submit" Disabled="busy" /></EditForm></section>
+@code {
+    private List<BankAccount> accounts = []; private List<PlaidItem> items = []; private ManualInput input = new();
+    private string? message; private bool busy; private IJSObjectReference? module; private DotNetObjectReference<Accounts>? self;
+    protected override async Task OnInitializedAsync() => await Load();
+    protected override async Task OnAfterRenderAsync(bool firstRender) { if (firstRender) { module = await JS.InvokeAsync<IJSObjectReference>("import", "./plaid-link.js"); self = DotNetObjectReference.Create(this); await module.InvokeVoidAsync("resume", self); } }
+    private async Task Load() { var owner = await User.Id(); await using var db = await Factory.CreateDbContextAsync(); accounts = await db.BankAccounts.Where(x => x.UserId == owner).OrderBy(x => x.Name).ToListAsync(); items = await db.PlaidItems.Where(x => x.UserId == owner).ToListAsync(); }
+    private async Task Run(Func<Task> work) { busy = true; message = null; try { await work(); await Load(); } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or PlaidException) { message = ex.Message; } finally { busy = false; } }
+    private async Task Connect() => await Run(async () => { var token = await Plaid.LinkToken(await User.Id()); await module!.InvokeVoidAsync("open", token.GetProperty("link_token").GetString(), self, null); });
+    private async Task Repair(Guid id) => await Run(async () => { var token = await Sync.UpdateLink(await User.Id(), id); await module!.InvokeVoidAsync("open", token, self, id.ToString()); });
+    [JSInvokable] public async Task LinkSucceeded(string token, string? itemId) {
+        await Run(async () => { var owner = await User.Id(); Guid id;
+            if (itemId is null) id = await Sync.Connect(owner, token);
+            else { id = Guid.Parse(itemId); await using var db = await Factory.CreateDbContextAsync(); if (!await db.PlaidItems.AnyAsync(x => x.Id == id && x.UserId == owner)) throw new InvalidOperationException("Connection not found."); }
+            Jobs.Enqueue<PlaidSync>(x => x.SyncItem(id)); message = "Bank connected. Initial sync queued; refresh the view shortly.";
+        }); await InvokeAsync(StateHasChanged);
+    }
+    [JSInvokable] public Task LinkExited(string? error) { message = error is null ? "Bank connection closed." : "Bank connection could not be completed. Please try again."; return InvokeAsync(StateHasChanged); }
+    private async Task Queue(Guid id) => await Run(async () => { await using var db = await Factory.CreateDbContextAsync(); var owner = await User.Id(); if (!await db.PlaidItems.AnyAsync(x => x.Id == id && x.UserId == owner)) throw new InvalidOperationException("Connection not found."); Jobs.Enqueue<PlaidSync>(x => x.SyncItem(id)); message = "Sync queued. Refresh the view shortly."; });
+    private async Task Toggle(BankAccount account, bool include) => await Run(async () => await Budget.SaveAccount(await User.Id(), account.Id, account.Name, account.AvailableBalance ?? 0, include));
+    private async Task SaveManual(BankAccount account) => await Run(async () => await Budget.SaveAccount(await User.Id(), account.Id, account.Name, account.AvailableBalance ?? 0, account.IncludeInBudget));
+    private async Task AddManual() => await Run(async () => { await Budget.SaveAccount(await User.Id(), null, input.Name, input.Balance, true); input = new(); });
+    public async ValueTask DisposeAsync() { self?.Dispose(); if (module is not null) { try { await module.DisposeAsync(); } catch (JSDisconnectedException) { } } }
+    private class ManualInput { [System.ComponentModel.DataAnnotations.Required, System.ComponentModel.DataAnnotations.StringLength(120)] public string Name { get; set; } = ""; public decimal Balance { get; set; } }
+}

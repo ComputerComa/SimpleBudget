@@ -1,0 +1,12 @@
+bin/
+obj/
+.keys/
+artifacts/
+TestResults/
+*.user
+*.db
+*.db-*
+appsettings.Local.json
+.env
+*.env
+!*.env.example

@@ -1,0 +1,33 @@
+@page "/recurring"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject BudgetService Budget
+@inject CurrentUser User
+<PageTitle>Recurring bills · SimpleBudget</PageTitle>
+<p class="eyebrow">THE REGULARS</p><h1>Recurring bills</h1><p class="lede">Give every bill a place in your paycheck plan.</p>
+@if (message is not null) { <p class="notice" role="status">@message</p> }
+<section class="panel"><h2>Add a recurring bill</h2>
+<EditForm Model="input" OnValidSubmit="Add" FormName="add-recurring"><DataAnnotationsValidator /><ValidationSummary />
+    <div class="form-grid"><label>Bill name<InputText @bind-Value="input.Name" /></label><label>Amount (USD)<InputNumber @bind-Value="input.Amount" step="0.01" /></label><label>First due date<InputDate @bind-Value="input.StartDate" /></label><label>Repeats<InputSelect @bind-Value="input.Frequency">@foreach (var f in Enum.GetValues<Frequency>()) { <option value="@f">@f</option> }</InputSelect></label></div>
+    <RadzenButton Text="Add bill" ButtonType="ButtonType.Submit" Disabled="busy" />
+</EditForm></section>
+<p class="muted">Amount changes apply to unpaid bills due today or later. Pausing removes future unpaid bills; overdue bills stay in the plan.</p>
+@if (rules.Count == 0) { <div class="empty">No recurring bills yet.</div> }
+@foreach (var rule in rules)
+{
+    <section class="rule-row"><div><strong>@rule.Name</strong><p class="muted">@rule.Frequency · from @rule.StartDate.ToString("MMM d, yyyy") · @(rule.Active ? "Active" : "Paused")</p></div>
+    <label>Amount (USD)<InputNumber @bind-Value="rule.Amount" step="0.01" /></label><RadzenButton Text="Save amount" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Save(rule, rule.Active))" /><RadzenButton Text="@(rule.Active ? "Pause" : "Resume")" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Save(rule, !rule.Active))" /></section>
+}
+@code {
+    private List<RecurringBill> rules = []; private RecurringInput input = new(); private string? message; private bool busy;
+    protected override async Task OnInitializedAsync() => rules = await Budget.Recurring(await User.Id());
+    private async Task Add() => await Run(async () => { await Budget.AddRecurring(await User.Id(), input.Name, input.Amount, input.StartDate, input.Frequency); input = new(); });
+    private async Task Save(RecurringBill rule, bool active) => await Run(async () => await Budget.UpdateRecurring(await User.Id(), rule.Id, rule.Amount, active));
+    private async Task Run(Func<Task> work) { busy = true; try { await work(); rules = await Budget.Recurring(await User.Id()); message = "Saved. Your paycheck plan is up to date."; } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { message = ex.Message; } finally { busy = false; } }
+    private class RecurringInput {
+        [System.ComponentModel.DataAnnotations.Required, System.ComponentModel.DataAnnotations.StringLength(120)] public string Name { get; set; } = "";
+        [System.ComponentModel.DataAnnotations.Range(typeof(decimal), "0", "999999999")] public decimal Amount { get; set; }
+        public DateOnly StartDate { get; set; } = DateOnly.FromDateTime(DateTime.Today);
+        public Frequency Frequency { get; set; } = Frequency.Monthly;
+    }
+}

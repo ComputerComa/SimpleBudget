@@ -1,0 +1,36 @@
+@page "/"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject BudgetService Budget
+@inject CurrentUser User
+<PageTitle>Overview · SimpleBudget</PageTitle>
+<header class="page-header"><div><p class="eyebrow">YOUR PAYCHECK PLAN</p><h1>A little clarity.<br />A lot more breathing room.</h1></div><a href="/settings">Edit paycheck schedule ↗</a></header>
+@if (error is not null) { <p class="notice error" role="alert">@error</p> }
+@if (snapshot is null) { <p class="empty">Loading your budget…</p> }
+else
+{
+    <section class="balance-strip">
+        <div class="spendable"><p class="eyebrow">SAFE TO SPEND · USD</p><div class="big-number">@Money(snapshot.SafeToSpend)</div><p>Until @snapshot.NextPayday.ToString("MMM d") · next payday</p></div>
+        <div class="math"><div><span>Available cash</span><strong>@Money(snapshot.Available)</strong></div><div><span>Upcoming &amp; overdue bills</span><strong>− @Money(snapshot.UnpaidBills)</strong></div><div><span>Paid, awaiting bank match</span><strong>− @Money(snapshot.UnreconciledPayments)</strong></div><div><span>Savings set aside</span><strong>− @Money(snapshot.SavingsReserve)</strong></div></div>
+    </section>
+    @if (snapshot.BalancesStale) { <p class="notice">Balance estimate needs attention. Add an account, refresh stale balances, or check accounts with unavailable balances. Missing available balances contribute no positive cash.</p> }
+    @if (snapshot.SafeToSpend < 0) { <p class="notice error">Your plan is short by @Money(-snapshot.SafeToSpend). Review bills, available funds, and your savings reserve.</p> }
+    <section class="section-heading"><div><p class="eyebrow">@snapshot.PeriodStart.ToString("MMM d") – @snapshot.NextPayday.AddDays(-1).ToString("MMM d")</p><h2>Bills before next payday</h2></div><a href="/recurring">Manage recurring bills ↗</a></section>
+    <p class="muted">Includes unpaid overdue bills. Bills due on payday belong to the next period.</p>
+    @if (snapshot.Bills.Count == 0) { <div class="empty"><h3>A clear calendar.</h3><p>Add your recurring bills to start planning this paycheck.</p><a href="/recurring">Add a recurring bill →</a></div> }
+    @foreach (var bill in snapshot.Bills)
+    {
+        <div class="bill-row"><div class="date-tile"><small>@bill.DueDate.ToString("MMM")</small><strong>@bill.DueDate.Day</strong></div><div class="bill-description"><strong>@bill.Name</strong><span class="@(bill.PaidAt is null && bill.DueDate < snapshot.Today ? "overdue" : "muted")">@(bill.PaidAt is not null ? bill.TransactionId is null ? "Paid · awaiting bank match" : "Paid · matched" : bill.DueDate < snapshot.Today ? "Overdue" : "Upcoming")</span></div><strong class="amount">@Money(bill.Amount)</strong>
+        @if (bill.PaidAt is null) { <RadzenButton Text="Mark paid" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Act(bill.Id, false))" /> }
+        else { <RadzenButton Text="Reopen" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Act(bill.Id, true))" /> }
+        </div>
+    }
+    <p class="footnote">Marking paid records your payment; it does not send money. Match a posted transaction to clear the payment reserve.</p>
+}
+@code {
+    private BudgetSnapshot? snapshot; private string? error; private bool busy;
+    private static string Money(decimal value) => value.ToString("C", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
+    protected override async Task OnInitializedAsync() => await Load();
+    private async Task Load() { try { snapshot = await Budget.Snapshot(await User.Id()); } catch { error = "Unable to load your budget. Check database connectivity and try again."; } }
+    private async Task Act(Guid id, bool reopen) { busy = true; error = null; try { var owner = await User.Id(); if (reopen) await Budget.Unmatch(owner, id); else await Budget.MarkPaid(owner, id); await Load(); } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { error = ex.Message; } finally { busy = false; } }
+}

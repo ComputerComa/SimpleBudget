@@ -1,0 +1,30 @@
+@page "/transactions"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject CurrentUser User
+@inject BudgetService Budget
+@inject IDbContextFactory<ApplicationDbContext> Factory
+<PageTitle>Transactions · SimpleBudget</PageTitle>
+<p class="eyebrow">CONNECT THE DOTS</p><h1>Transactions</h1><p class="lede">Match a bank payment to a bill. Know exactly what is covered.</p>
+@if (message is not null) { <p class="notice" role="status">@message</p> }
+<p class="muted">Latest 200 transactions. Positive amounts are money out; negative amounts are money in. Suggestions use the same amount and a due date within 7 days; review the merchant before matching.</p>
+@if (transactions.Count == 0) { <div class="empty">No transactions yet. Connect a bank on the Accounts page.</div> }
+@foreach (var transaction in transactions)
+{
+    var matched = bills.FirstOrDefault(x => x.TransactionId == transaction.Id);
+    var candidates = bills.Where(x => x.TransactionId == null && x.Amount == transaction.Amount && Math.Abs(x.DueDate.DayNumber - transaction.Date.DayNumber) <= 7).ToList();
+    <section class="transaction-row"><div><strong>@transaction.Name</strong><p class="muted">@transaction.Date.ToString("MMM d, yyyy") · @accountNames.GetValueOrDefault(transaction.AccountId) · @(transaction.Pending ? "Pending" : "Posted")</p></div><strong>@transaction.Amount.ToString("N2") @transaction.Currency</strong>
+    @if (matched is not null) { <span class="tag">Matched: @matched.Name</span> }
+    else if (!transaction.Pending && transaction.Amount > 0 && transaction.Currency == "USD")
+    {
+        <label>Match to bill<select value="@selected.GetValueOrDefault(transaction.Id)" @onchange="@(e => selected[transaction.Id] = e.Value?.ToString() ?? "")"><option value="">Choose bill…</option>@foreach (var bill in bills.Where(x => x.TransactionId == null && x.Amount == transaction.Amount)) { <option value="@bill.Id">@(candidates.Contains(bill) ? "Suggested · " : "")@bill.Name · @bill.DueDate.ToString("MMM d")</option> }</select></label>
+        <RadzenButton Text="Confirm match" ButtonStyle="ButtonStyle.Light" Disabled="@(busy || !Guid.TryParse(selected.GetValueOrDefault(transaction.Id), out _))" Click="@(() => Match(transaction.Id))" />
+    }
+    </section>
+}
+@code {
+    private List<BankTransaction> transactions = []; private List<Bill> bills = []; private Dictionary<Guid, string> accountNames = []; private Dictionary<Guid, string> selected = []; private bool busy; private string? message;
+    protected override async Task OnInitializedAsync() => await Load();
+    private async Task Load() { var owner = await User.Id(); await Budget.Snapshot(owner); await using var db = await Factory.CreateDbContextAsync(); transactions = await db.BankTransactions.Where(x => x.UserId == owner && !x.Removed).OrderByDescending(x => x.Date).ThenBy(x => x.Name).Take(200).ToListAsync(); bills = await db.Bills.Where(x => x.UserId == owner).OrderBy(x => x.DueDate).ToListAsync(); accountNames = await db.BankAccounts.Where(x => x.UserId == owner).ToDictionaryAsync(x => x.Id, x => x.Name); }
+    private async Task Match(Guid id) { busy = true; try { await Budget.MarkPaid(await User.Id(), Guid.Parse(selected[id]), id); await Load(); message = "Payment matched. Your paycheck plan has been updated."; } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { message = ex.Message; } finally { busy = false; } }
+}

@@ -1,0 +1,30 @@
+@page "/settings"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject CurrentUser User
+@inject BudgetService Budget
+@inject TokenService Tokens
+@inject IDbContextFactory<ApplicationDbContext> Factory
+@inject NavigationManager Navigation
+<PageTitle>Settings · SimpleBudget</PageTitle>
+<p class="eyebrow">MAKE IT YOURS</p><h1>Your paycheck rhythm</h1><p class="lede">Set the dates. Protect your savings. Let the plan do the math.</p>
+@if (message is not null) { <p class="notice" role="status">@message</p> }
+@if (settings is not null)
+{
+<section class="panel"><h2>Paychecks &amp; savings</h2><EditForm Model="settings" OnValidSubmit="Save" FormName="budget-settings"><div class="form-grid"><label>A known payday<InputDate @bind-Value="settings.PaydayAnchor" /></label><label>Days between paychecks<InputNumber @bind-Value="settings.PaycheckIntervalDays" min="1" max="366" /></label><label>Savings reserve (USD)<InputNumber @bind-Value="settings.SavingsReserve" step="0.01" /></label><label>Time zone (IANA)<InputText @bind-Value="settings.TimeZone" /></label></div><p class="muted">The savings reserve is money you keep untouched in included cash accounts. If a savings account is excluded, do not reserve that balance again here. Bills due on the next payday go into the next period. This version budgets in USD with a fixed day interval (for example, 7 or 14 days).</p><RadzenButton Text="Save paycheck plan" ButtonType="ButtonType.Submit" Disabled="busy" /></EditForm></section>
+}
+<section class="panel"><p class="eyebrow">AI ACCESS</p><h2>MCP connection</h2><p>Streamable HTTP endpoint: <code>@(Navigation.BaseUri.TrimEnd('/') + "/mcp")</code></p><p class="muted">Create a token and send it as <code>Authorization: Bearer YOUR_TOKEN</code>. Tokens expire after 90 days. Read-only tokens can inspect your budget; write tokens can add bills, update recurring amounts and record payments.</p>
+<div class="form-grid"><label>Token name<input @bind="tokenName" maxlength="120" /></label><label class="inline"><input type="checkbox" @bind="canWrite" /> Allow bill changes</label></div><RadzenButton Text="Create token" Disabled="busy" Click="Create" />
+@if (newToken is not null) { <div class="notice"><strong>Copy this token now; it will not be shown again.</strong><textarea readonly aria-label="New MCP access token" rows="3">@newToken</textarea><button class="text-button" @onclick="() => newToken = null">Hide token</button></div> }
+@foreach (var token in tokens) { <div class="connection-row"><div><strong>@token.Name</strong><p class="muted">@(token.CanWrite ? "Read & write" : "Read only") · expires @token.ExpiresAt.ToString("yyyy-MM-dd")</p></div><RadzenButton Text="Revoke" ButtonStyle="ButtonStyle.Light" Disabled="busy" Click="@(() => Revoke(token.Id))" /></div> }
+</section>
+<section class="panel"><h2>Recent activity</h2>@foreach (var entry in audit) { <p class="audit"><time>@entry.CreatedAt.ToString("u")</time> @entry.Action</p> }</section>
+@code {
+    private BudgetSettings? settings; private List<ApiToken> tokens = []; private List<AuditEntry> audit = []; private string tokenName = "My AI assistant"; private bool canWrite; private bool busy; private string? newToken; private string? message;
+    protected override async Task OnInitializedAsync() { var owner = await User.Id(); await Budget.Snapshot(owner); await Load(); }
+    private async Task Load() { var owner = await User.Id(); await using var db = await Factory.CreateDbContextAsync(); settings = await db.BudgetSettings.SingleAsync(x => x.UserId == owner); tokens = await db.ApiTokens.Where(x => x.UserId == owner).OrderBy(x => x.Name).ToListAsync(); audit = await db.AuditEntries.Where(x => x.UserId == owner).OrderByDescending(x => x.CreatedAt).Take(20).ToListAsync(); }
+    private async Task Save() => await Run(async () => { await Budget.SaveSettings(await User.Id(), settings!.PaydayAnchor, settings.PaycheckIntervalDays, settings.SavingsReserve, settings.TimeZone); message = "Paycheck plan saved."; });
+    private async Task Create() => await Run(async () => { newToken = await Tokens.Create(await User.Id(), tokenName, canWrite); });
+    private async Task Revoke(Guid id) => await Run(async () => { await Tokens.Revoke(await User.Id(), id); newToken = null; message = "Token revoked."; });
+    private async Task Run(Func<Task> action) { busy = true; message = null; try { await action(); await Load(); } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or TimeZoneNotFoundException) { message = ex.Message; } finally { busy = false; } }
+}
